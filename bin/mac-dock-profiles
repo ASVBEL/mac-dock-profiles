@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""mac-dock-profiles: Save, switch, and restore macOS Dock, Finder & Desktop workspace profiles."""
+
+import argparse
+import datetime
+import json
+import os
+import platform
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "1.0.0"
+CONFIG_DIR = Path(os.environ.get("MAC_DOCK_PROFILES_DIR", Path.home() / ".config" / "mac-dock-profiles"))
+PROFILES_DIR = CONFIG_DIR / "profiles"
+BACKUPS_DIR = CONFIG_DIR / "backups"
+
+MANAGED_KEYS = [
+    ("com.apple.dock", "autohide", "bool", "Dock auto-hide"),
+    ("com.apple.dock", "autohide-delay", "float", "Dock auto-hide delay (s)"),
+    ("com.apple.dock", "autohide-time-modifier", "float", "Dock animation speed"),
+    ("com.apple.dock", "tilesize", "int", "Dock icon size"),
+    ("com.apple.dock", "magnification", "bool", "Dock magnification"),
+    ("com.apple.dock", "largesize", "int", "Dock magnified size"),
+    ("com.apple.dock", "orientation", "string", "Dock position (bottom/left/right)"),
+    ("com.apple.dock", "show-recents", "bool", "Show recent apps in Dock"),
+    ("com.apple.dock", "minimize-to-application", "bool", "Minimize windows into app icon"),
+    ("com.apple.finder", "AppleShowAllFiles", "bool", "Show hidden files in Finder"),
+    ("com.apple.finder", "ShowPathbar", "bool", "Show Finder path bar"),
+    ("com.apple.finder", "ShowStatusBar", "bool", "Show Finder status bar"),
+    ("com.apple.finder", "FXPreferredViewStyle", "string", "Finder default view (Nlsv/icnv/clmv/glyv)"),
+    ("com.apple.finder", "CreateDesktop", "bool", "Show Desktop icons"),
+    ("NSGlobalDomain", "AppleShowAllExtensions", "bool", "Show all filename extensions"),
+]
+
+PRESETS = {
+    "minimal": {
+        "description": "Clean minimalist workspace: auto-hidden compact Dock, hidden Desktop icons, list-view Finder",
+        "settings": {
+            "com.apple.dock": {
+                "autohide": True,
+                "autohide-delay": 0.0,
+                "autohide-time-modifier": 0.25,
+                "tilesize": 40,
+                "magnification": False,
+                "orientation": "bottom",
+                "show-recents": False,
+                "minimize-to-application": True,
+            },
+            "com.apple.finder": {
+                "AppleShowAllFiles": False,
+                "ShowPathbar": True,
+                "ShowStatusBar": False,
+                "FXPreferredViewStyle": "Nlsv",
+                "CreateDesktop": False,
+            },
+            "NSGlobalDomain": {
+                "AppleShowAllExtensions": False,
+            },
+        },
+    },
+    "dev": {
+        "description": "Developer setup: instant Dock reveal, hidden files & extensions visible, Finder path/status bars",
+        "settings": {
+            "com.apple.dock": {
+                "autohide": True,
+                "autohide-delay": 0.0,
+                "autohide-time-modifier": 0.15,
+                "tilesize": 44,
+                "magnification": False,
+                "orientation": "left",
+                "show-recents": False,
+                "minimize-to-application": True,
+            },
+            "com.apple.finder": {
+                "AppleShowAllFiles": True,
+                "ShowPathbar": True,
+                "ShowStatusBar": True,
+                "FXPreferredViewStyle": "clmv",
+                "CreateDesktop": True,
+            },
+            "NSGlobalDomain": {
+                "AppleShowAllExtensions": True,
+            },
+        },
+    },
+    "focus": {
+        "description": "Distraction-free focus mode: hidden Desktop clutter, auto-hidden Dock, no recent apps",
+        "settings": {
+            "com.apple.dock": {
+                "autohide": True,
+                "autohide-delay": 0.2,
+                "autohide-time-modifier": 0.2,
+                "tilesize": 38,
+                "magnification": False,
+                "show-recents": False,
+                "minimize-to-application": True,
+            },
+            "com.apple.finder": {
+                "CreateDesktop": False,
+                "ShowPathbar": False,
+                "ShowStatusBar": False,
+            },
+        },
+    },
+    "default": {
+        "description": "Restore standard macOS stock defaults for Dock, Finder, and Desktop",
+        "settings": {
+            "com.apple.dock": {
+                "autohide": False,
+                "autohide-delay": 0.5,
+                "autohide-time-modifier": 0.5,
+                "tilesize": 56,
+                "magnification": False,
+                "orientation": "bottom",
+                "show-recents": True,
+                "minimize-to-application": False,
+            },
+            "com.apple.finder": {
+                "AppleShowAllFiles": False,
+                "ShowPathbar": False,
+                "ShowStatusBar": False,
+                "FXPreferredViewStyle": "icnv",
+                "CreateDesktop": True,
+            },
+            "NSGlobalDomain": {
+                "AppleShowAllExtensions": False,
+            },
+        },
+    },
+}
+
+KEY_TYPE_MAP = {(d, k): t for d, k, t, _ in MANAGED_KEYS}
+
+
+def is_macos() -> bool:
+    return platform.system() == "Darwin"
+
+
+def ensure_dirs() -> None:
+    PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def parse_defaults_value(raw: str, val_type: str):
+    raw = raw.strip()
+    if val_type == "bool":
+        return raw in ("1", "true", "TRUE", "yes", "YES")
+    if val_type == "int":
+        return int(float(raw))
+    if val_type == "float":
+        return float(raw)
+    return raw
+
+
+def read_current_settings() -> dict:
+    settings = {}
+    if not is_macos():
+        return settings
+    for domain, key, val_type, _ in MANAGED_KEYS:
+        res = subprocess.run(
+            ["defaults", "read", domain, key],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            try:
+                settings.setdefault(domain, {})[key] = parse_defaults_value(res.stdout, val_type)
+            except ValueError:
+                pass
+    return settings
+
+
+def format_defaults_cmd(domain: str, key: str, value) -> list:
+    val_type = KEY_TYPE_MAP.get((domain, key), "string")
+    if val_type == "bool":
+        return ["defaults", "write", domain, key, "-bool", "true" if value else "false"]
+    if val_type == "int":
+        return ["defaults", "write", domain, key, "-int", str(int(value))]
+    if val_type == "float":
+        return ["defaults", "write", domain, key, "-float", str(float(value))]
+    return ["defaults", "write", domain, key, "-string", str(value)]
+
+
+def load_profile(name: str) -> dict:
+    if name in PRESETS:
+        return PRESETS[name]
+    path = PROFILES_DIR / f"{name}.json"
+    if not path.exists():
+        raise FileNotFoundError(f"Profile '{name}' not found. Run 'presets' or 'list' to see available profiles.")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def apply_settings(settings: dict, dry_run: bool = False) -> None:
+    commands = []
+    touched_dock = False
+    touched_finder = False
+
+    for domain, kv in settings.items():
+        if domain == "com.apple.dock":
+            touched_dock = True
+        if domain in ("com.apple.finder", "NSGlobalDomain"):
+            touched_finder = True
+        for key, value in kv.items():
+            commands.append(format_defaults_cmd(domain, key, value))
+
+    if touched_dock:
+        commands.append(["killall", "Dock"])
+    if touched_finder:
+        commands.append(["killall", "Finder"])
+
+    if dry_run:
+        print("[dry-run] Commands that would run:")
+        for cmd in commands:
+            print("  " + " ".join(cmd))
+        return
+
+    if not is_macos():
+        print("Error: Applying settings requires macOS (Darwin). Use --dry-run to preview commands.", file=sys.stderr)
+        sys.exit(1)
+
+    for cmd in commands:
+        subprocess.run(cmd, check=False)
+
+
+def cmd_presets(_args) -> None:
+    print("Built-in presets:")
+    for name, data in PRESETS.items():
+        print(f"  - {name:10s} {data['description']}")
+
+
+def cmd_list(_args) -> None:
+    ensure_dirs()
+    files = sorted(PROFILES_DIR.glob("*.json"))
+    if not files:
+        print("No custom profiles saved yet. Run 'mac-dock-profiles save <name>' on macOS.")
+        return
+    print("Saved custom profiles:")
+    for f in files:
+        try:
+            desc = json.loads(f.read_text(encoding="utf-8")).get("description", "")
+        except Exception:
+            desc = ""
+        print(f"  - {f.stem:16s} {desc}")
+
+
+def cmd_show(args) -> None:
+    data = load_profile(args.name)
+    print(json.dumps(data, indent=2))
+
+
+def cmd_save(args) -> None:
+    ensure_dirs()
+    if args.name in PRESETS:
+        print(f"Error: '{args.name}' is a built-in preset name. Choose another name.", file=sys.stderr)
+        sys.exit(1)
+    if not is_macos() and not args.dry_run:
+        print("Error: Saving live macOS settings requires macOS (Darwin).", file=sys.stderr)
+        sys.exit(1)
+    settings = read_current_settings()
+    payload = {
+        "description": args.description or f"Saved on {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "settings": settings,
+    }
+    target = PROFILES_DIR / f"{args.name}.json"
+    if args.dry_run:
+        print(f"[dry-run] Would write profile to {target}:")
+        print(json.dumps(payload, indent=2))
+        return
+    target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(f"Saved profile '{args.name}' to {target}")
+
+
+def cmd_apply(args) -> None:
+    ensure_dirs()
+    profile = load_profile(args.name)
+    if not args.no_backup and not args.dry_run and is_macos():
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_path = BACKUPS_DIR / f"backup-{stamp}.json"
+        backup_data = {
+            "description": f"Auto-backup before applying '{args.name}'",
+            "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "settings": read_current_settings(),
+        }
+        backup_path.write_text(json.dumps(backup_data, indent=2), encoding="utf-8")
+        print(f"Backup saved: {backup_path}")
+    apply_settings(profile.get("settings", {}), dry_run=args.dry_run)
+    if not args.dry_run:
+        print(f"Applied profile '{args.name}'.")
+
+
+def cmd_backups(_args) -> None:
+    ensure_dirs()
+    files = sorted(BACKUPS_DIR.glob("backup-*.json"), reverse=True)
+    if not files:
+        print("No backups found.")
+        return
+    print("Available backups (newest first):")
+    for f in files:
+        print(f"  - {f.name}")
+
+
+def cmd_restore(args) -> None:
+    ensure_dirs()
+    if args.backup:
+        target = Path(args.backup)
+        if not target.exists():
+            target = BACKUPS_DIR / args.backup
+    else:
+        files = sorted(BACKUPS_DIR.glob("backup-*.json"), reverse=True)
+        if not files:
+            print("Error: No backups found to restore.", file=sys.stderr)
+            sys.exit(1)
+        target = files[0]
+    if not target.exists():
+        print(f"Error: Backup not found: {target}", file=sys.stderr)
+        sys.exit(1)
+    data = json.loads(target.read_text(encoding="utf-8"))
+    apply_settings(data.get("settings", {}), dry_run=args.dry_run)
+    if not args.dry_run:
+        print(f"Restored settings from {target.name}.")
+
+
+def cmd_delete(args) -> None:
+    ensure_dirs()
+    target = PROFILES_DIR / f"{args.name}.json"
+    if not target.exists():
+        print(f"Error: Custom profile '{args.name}' not found.", file=sys.stderr)
+        sys.exit(1)
+    target.unlink()
+    print(f"Deleted profile '{args.name}'.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mac-dock-profiles",
+        description="Save, switch, and safely restore macOS Dock, Finder & Desktop workspace profiles.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("presets", help="List built-in workspace presets").set_defaults(func=cmd_presets)
+    sub.add_parser("list", help="List saved custom profiles").set_defaults(func=cmd_list)
+
+    p_show = sub.add_parser("show", help="Print a preset or saved profile as JSON")
+    p_show.add_argument("name", help="Preset or custom profile name")
+    p_show.set_defaults(func=cmd_show)
+
+    p_save = sub.add_parser("save", help="Snapshot your current macOS Dock/Finder/Desktop settings")
+    p_save.add_argument("name", help="Custom profile name")
+    p_save.add_argument("-d", "--description", default="", help="Optional profile description")
+    p_save.add_argument("--dry-run", action="store_true", help="Preview without saving")
+    p_save.set_defaults(func=cmd_save)
+
+    p_apply = sub.add_parser("apply", help="Apply a preset or custom profile (auto-backups first)")
+    p_apply.add_argument("name", help="Preset or custom profile name")
+    p_apply.add_argument("--dry-run", action="store_true", help="Print defaults commands without executing")
+    p_apply.add_argument("--no-backup", action="store_true", help="Skip automatic pre-apply backup")
+    p_apply.set_defaults(func=cmd_apply)
+
+    sub.add_parser("backups", help="List automatic settings backups").set_defaults(func=cmd_backups)
+
+    p_restore = sub.add_parser("restore", help="Restore the latest (or specified) backup")
+    p_restore.add_argument("backup", nargs="?", help="Optional backup filename or path")
+    p_restore.add_argument("--dry-run", action="store_true", help="Preview restore commands")
+    p_restore.set_defaults(func=cmd_restore)
+
+    p_del = sub.add_parser("delete", help="Delete a saved custom profile")
+    p_del.add_argument("name", help="Custom profile name")
+    p_del.set_defaults(func=cmd_delete)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
